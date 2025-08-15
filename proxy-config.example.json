@@ -1,0 +1,16 @@
+{
+  "proxy_port": 9090,
+  "mcp_hosts": [
+    "mcp.github.com",
+    "api.anthropic.com",
+    "mcp.openai.com"
+  ],
+  "gateway_url": "https://agentgateway.dev",
+  "log_level": "info",
+  "oauth": {
+    "client_id": "your-oauth-client-id",
+    "client_secret": "your-oauth-client-secret",
+    "issuer_url": "https://your-identity-provider.com",
+    "scopes": "openid profile email"
+  }
+}

@@ -3,12 +3,13 @@
 # Set default proxy port from config, allow override via environment variable
 PROXY_PORT=${PROXY_PORT:-9090}
 
-echo "=== Testing MCP Proxy Phase 1 ==="
+echo "=== Testing MCP Proxy Phase 2 ==="
 echo "Using proxy port: $PROXY_PORT"
 echo
 
 # Test health check
 echo "1. Testing health check endpoint..."
+echo "This should show OAuth status:"
 curl -s http://localhost:$PROXY_PORT/health | jq . 2>/dev/null || curl -s http://localhost:$PROXY_PORT/health
 echo -e "\n"
 
@@ -30,4 +31,16 @@ echo "This should route to agentgateway.dev:"
 curl -x http://localhost:$PROXY_PORT -v https://api.anthropic.com/test 2>&1 | head -20
 echo
 
+# Test authentication status
+echo "5. Testing authentication status..."
+echo "Current auth status:"
+curl -s http://localhost:$PROXY_PORT/health | jq '.auth_status, .oauth_enabled' 2>/dev/null || curl -s http://localhost:$PROXY_PORT/health | grep -E "(auth_status|oauth_enabled)"
+echo
+
 echo "=== Test Complete ==="
+echo
+echo "Phase 2 Features:"
+echo "✅ OAuth Device Code Flow authentication"
+echo "✅ Token storage and refresh"
+echo "✅ Authentication status in health check"
+echo "✅ Automatic token management"

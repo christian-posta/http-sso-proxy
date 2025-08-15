@@ -6,5 +6,11 @@
     "mcp.openai.com"
   ],
   "gateway_url": "https://agentgateway.dev",
-  "log_level": "info"
+  "log_level": "info",
+  "oauth": {
+    "client_id": "http-sso-proxy",
+    "client_secret": "zZNytf6fJPkWOdIQrpraxXZB9FzVWGkv", 
+    "issuer_url": "http://localhost:8080/realms/mcp-realm",
+    "scopes": "openid profile email"
+  }
 }

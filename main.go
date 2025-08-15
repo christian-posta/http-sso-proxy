@@ -16,17 +16,19 @@ import (
 
 // Config represents the proxy configuration
 type Config struct {
-	ProxyPort  int      `json:"proxy_port"`
-	MCPHosts   []string `json:"mcp_hosts"`
-	GatewayURL string   `json:"gateway_url"`
-	LogLevel   string   `json:"log_level"`
+	ProxyPort  int         `json:"proxy_port"`
+	MCPHosts   []string    `json:"mcp_hosts"`
+	GatewayURL string      `json:"gateway_url"`
+	LogLevel   string      `json:"log_level"`
+	OAuth      *AuthConfig `json:"oauth"`
 }
 
 // SimpleProxy handles HTTP requests and routes them appropriately
 type SimpleProxy struct {
-	config     *Config
-	gatewayURL *url.URL
-	logger     *log.Logger
+	config      *Config
+	gatewayURL  *url.URL
+	logger      *log.Logger
+	authManager *AuthManager
 }
 
 // NewSimpleProxy creates a new proxy instance
@@ -38,10 +40,20 @@ func NewSimpleProxy(config *Config) (*SimpleProxy, error) {
 
 	logger := log.New(os.Stdout, "[PROXY] ", log.LstdFlags|log.Lshortfile)
 
+	// Initialize auth manager if OAuth config is provided
+	var authManager *AuthManager
+	if config.OAuth != nil {
+		authManager, err = NewAuthManager(config.OAuth, logger)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create auth manager: %w", err)
+		}
+	}
+
 	return &SimpleProxy{
-		config:     config,
-		gatewayURL: gatewayURL,
-		logger:     logger,
+		config:      config,
+		gatewayURL:  gatewayURL,
+		logger:      logger,
+		authManager: authManager,
 	}, nil
 }
 
@@ -234,7 +246,7 @@ func loadConfig(filename string) (*Config, error) {
 // createDefaultConfig creates a default configuration file
 func createDefaultConfig(filename string) error {
 	defaultConfig := Config{
-		ProxyPort: 8080,
+		ProxyPort: 9090,
 		MCPHosts: []string{
 			"mcp.github.com",
 			"api.anthropic.com",
@@ -242,6 +254,12 @@ func createDefaultConfig(filename string) error {
 		},
 		GatewayURL: "https://agentgateway.dev",
 		LogLevel:   "info",
+		OAuth: &AuthConfig{
+			ClientID:     "your-client-id",
+			ClientSecret: "your-client-secret",
+			IssuerURL:    "https://your-identity-provider.com",
+			Scopes:       "openid profile email",
+		},
 	}
 
 	file, err := os.Create(filename)
@@ -253,7 +271,7 @@ func createDefaultConfig(filename string) error {
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(defaultConfig); err != nil {
-		return fmt.Errorf("failed to write config: %w", err)
+		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
 	return nil
@@ -267,6 +285,18 @@ func (p *SimpleProxy) healthCheck(w http.ResponseWriter, r *http.Request) {
 		"mcp_hosts":   p.config.MCPHosts,
 		"proxy_port":  p.config.ProxyPort,
 		"timestamp":   time.Now().Unix(),
+	}
+
+	// Add authentication status
+	if p.authManager != nil {
+		authStatus := "unauthenticated"
+		if p.authManager.hasValidTokens() {
+			authStatus = "authenticated"
+		}
+		response["auth_status"] = authStatus
+		response["oauth_enabled"] = true
+	} else {
+		response["oauth_enabled"] = false
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -297,6 +327,15 @@ func main() {
 		log.Fatalf("Failed to create proxy: %v", err)
 	}
 
+	// Perform authentication if OAuth is configured
+	if config.OAuth != nil {
+		fmt.Printf("=== OAuth Authentication ===\n")
+		if err := proxy.authManager.Authenticate(); err != nil {
+			log.Fatalf("Authentication failed: %v", err)
+		}
+		fmt.Printf("Authentication completed successfully!\n\n")
+	}
+
 	// Set up HTTP server with routes
 	mux := http.NewServeMux()
 
@@ -315,10 +354,15 @@ func main() {
 	}
 
 	// Print startup information
-	fmt.Printf("=== MCP Proxy Phase 1 ===\n")
+	fmt.Printf("=== MCP Proxy Phase 2 ===\n")
 	fmt.Printf("Proxy listening on port %d\n", config.ProxyPort)
 	fmt.Printf("Gateway URL: %s\n", config.GatewayURL)
 	fmt.Printf("MCP Hosts: %v\n", config.MCPHosts)
+	if config.OAuth != nil {
+		fmt.Printf("OAuth: Enabled (Issuer: %s)\n", config.OAuth.IssuerURL)
+	} else {
+		fmt.Printf("OAuth: Disabled\n")
+	}
 	fmt.Printf("Health check available at http://localhost:%d/health\n", config.ProxyPort)
 	fmt.Printf("\nTo test the proxy:\n")
 	fmt.Printf("curl -x http://localhost:%d http://mcp.github.com/test\n", config.ProxyPort)
