@@ -1,0 +1,32 @@
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    # Route for GitHub MCP backend
+    - name: github-mcp
+      matches:
+      - path:
+          pathPrefix: /
+        headers:
+        - name: x-original-host
+          value:
+            exact: "api.githubcopilot.com"
+      policies:
+        jwtAuth:
+          mode: strict
+          issuer: "http://localhost:8080/realms/mcp-realm"
+          audiences: ["agentgateway"]
+          jwks:
+            url: "http://localhost:8080/realms/mcp-realm/protocol/openid-connect/certs"
+        cors:
+          allowOrigins: ["*"]
+          allowHeaders: ["*"]
+          allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+      backends:
+      - mcp:
+          targets:
+          - name: github-mcp
+            stdio:
+              cmd: npx
+              args: ["@modelcontextprotocol/server-everything"]
+
