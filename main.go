@@ -62,21 +62,28 @@ func NewSimpleProxy(config *Config) (*SimpleProxy, error) {
 func (p *SimpleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	startTime := time.Now()
 
-	p.logger.Printf("Request: %s %s from %s", r.Method, r.URL.String(), r.RemoteAddr)
+	p.logger.Printf("=== Request Details ===")
+	p.logger.Printf("Method: %s", r.Method)
+	p.logger.Printf("URL: %s", r.URL.String())
+	p.logger.Printf("Host: %s", r.Host)
+	p.logger.Printf("RemoteAddr: %s", r.RemoteAddr)
+	p.logger.Printf("Headers: %v", r.Header)
+	p.logger.Printf("=====================")
 
 	// Handle CONNECT method for HTTPS proxying
 	if r.Method == "CONNECT" {
+		p.logger.Printf("Handling CONNECT request")
 		p.handleConnect(w, r)
 		p.logger.Printf("CONNECT request completed in %v", time.Since(startTime))
 		return
 	}
 
 	if p.shouldRouteToGateway(r.Host) {
-		p.logger.Printf("Routing %s to gateway", r.Host)
+		p.logger.Printf("Routing %s to gateway (MCP host)", r.Host)
 		p.routeToGateway(w, r)
 	} else {
-		p.logger.Printf("Host %s not in MCP host list, blocking", r.Host)
-		http.Error(w, fmt.Sprintf("Host %s not allowed", r.Host), http.StatusForbidden)
+		p.logger.Printf("Host %s not in MCP host list, forwarding directly", r.Host)
+		p.forwardDirectly(w, r)
 	}
 
 	p.logger.Printf("Request completed in %v", time.Since(startTime))
@@ -87,11 +94,18 @@ func (p *SimpleProxy) shouldRouteToGateway(host string) bool {
 	// Remove port from host if present
 	hostWithoutPort := strings.Split(host, ":")[0]
 
+	p.logger.Printf("shouldRouteToGateway: checking host '%s' (without port: '%s')", host, hostWithoutPort)
+	p.logger.Printf("Configured MCP hosts: %v", p.config.MCPHosts)
+
 	for _, mcpHost := range p.config.MCPHosts {
+		p.logger.Printf("Comparing '%s' with MCP host '%s'", hostWithoutPort, mcpHost)
 		if strings.Contains(hostWithoutPort, mcpHost) || hostWithoutPort == mcpHost {
+			p.logger.Printf("Host '%s' matches MCP host '%s' - allowing", hostWithoutPort, mcpHost)
 			return true
 		}
 	}
+
+	p.logger.Printf("Host '%s' does not match any MCP hosts - blocking", hostWithoutPort)
 	return false
 }
 
@@ -102,9 +116,12 @@ func (p *SimpleProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		host = r.URL.Host
 	}
 
+	p.logger.Printf("CONNECT request - Host: '%s', URL.Host: '%s'", r.Host, r.URL.Host)
+	p.logger.Printf("Checking if host '%s' should be routed to gateway", host)
+
 	if !p.shouldRouteToGateway(host) {
-		p.logger.Printf("CONNECT to %s blocked - not in MCP host list", host)
-		http.Error(w, fmt.Sprintf("CONNECT to %s not allowed", host), http.StatusForbidden)
+		p.logger.Printf("CONNECT to %s - forwarding directly (non-MCP host)", host)
+		p.handleDirectConnect(w, r)
 		return
 	}
 
@@ -184,6 +201,49 @@ func (p *SimpleProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	p.copyData(clientConn, destConn, "client->gateway")
 }
 
+// handleDirectConnect handles CONNECT requests for non-MCP hosts
+func (p *SimpleProxy) handleDirectConnect(w http.ResponseWriter, r *http.Request) {
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+
+	p.logger.Printf("Establishing direct CONNECT tunnel to %s", host)
+
+	// Connect directly to the destination
+	destConn, err := net.Dial("tcp", host)
+	if err != nil {
+		p.logger.Printf("Failed to connect to %s: %v", host, err)
+		http.Error(w, "Connection failed", http.StatusBadGateway)
+		return
+	}
+	defer destConn.Close()
+
+	// Hijack the client connection
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+
+	clientConn, _, err := hijacker.Hijack()
+	if err != nil {
+		p.logger.Printf("Failed to hijack connection: %v", err)
+		return
+	}
+	defer clientConn.Close()
+
+	// Send 200 Connection Established to client
+	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		p.logger.Printf("Failed to send 200 response: %v", err)
+		return
+	}
+
+	// Start bidirectional copying
+	go p.copyData(destConn, clientConn, "destination->client")
+	p.copyData(clientConn, destConn, "client->destination")
+}
+
 // copyData copies data between connections with logging
 func (p *SimpleProxy) copyData(dst, src net.Conn, direction string) {
 	defer dst.Close()
@@ -250,6 +310,26 @@ func (p *SimpleProxy) routeToGateway(w http.ResponseWriter, r *http.Request) {
 
 	// Use our modified request
 	proxy.ServeHTTP(w, proxyReq)
+}
+
+// forwardDirectly forwards non-MCP hosts directly to their destination
+func (p *SimpleProxy) forwardDirectly(w http.ResponseWriter, r *http.Request) {
+	// For non-MCP hosts, just forward the request directly
+	// This allows the proxy to work as a general proxy for development
+	p.logger.Printf("Forwarding %s %s directly to destination", r.Method, r.URL.String())
+
+	// Create a simple reverse proxy to the original destination
+	proxy := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			// Keep the original request as-is
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			p.logger.Printf("Direct forward error: %v", err)
+			http.Error(w, "Forwarding failed", http.StatusBadGateway)
+		},
+	}
+
+	proxy.ServeHTTP(w, r)
 }
 
 // loadConfig loads configuration from a JSON file
@@ -417,12 +497,23 @@ func main() {
 	// Health check endpoint - handle locally, don't proxy
 	mux.HandleFunc("/health", proxy.healthCheck)
 
-	// All other requests go through the proxy
-	mux.Handle("/", proxy)
+	// Test endpoint to verify proxy is working
+	mux.HandleFunc("/test", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "Proxy is working! Method: %s, Host: %s", r.Method, r.Host)
+	})
+
+	// Create custom handler that checks method first
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "CONNECT" {
+			proxy.handleConnect(w, r)
+		} else {
+			proxy.ServeHTTP(w, r)
+		}
+	})
 
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", config.ProxyPort),
-		Handler:      mux,
+		Handler:      handler,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  60 * time.Second,

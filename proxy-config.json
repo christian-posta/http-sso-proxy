@@ -1,9 +1,8 @@
 {
   "proxy_port": 9090,
   "mcp_hosts": [
-    "mcp.github.com",
-    "api.anthropic.com",
-    "mcp.openai.com"
+    "api.githubcopilot.com"
+
   ],
   "gateway_url": "http://localhost:3000",
   "log_level": "info",
