@@ -1,0 +1,333 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// Config represents the proxy configuration
+type Config struct {
+	ProxyPort  int      `json:"proxy_port"`
+	MCPHosts   []string `json:"mcp_hosts"`
+	GatewayURL string   `json:"gateway_url"`
+	LogLevel   string   `json:"log_level"`
+}
+
+// SimpleProxy handles HTTP requests and routes them appropriately
+type SimpleProxy struct {
+	config     *Config
+	gatewayURL *url.URL
+	logger     *log.Logger
+}
+
+// NewSimpleProxy creates a new proxy instance
+func NewSimpleProxy(config *Config) (*SimpleProxy, error) {
+	gatewayURL, err := url.Parse(config.GatewayURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid gateway URL: %w", err)
+	}
+
+	logger := log.New(os.Stdout, "[PROXY] ", log.LstdFlags|log.Lshortfile)
+
+	return &SimpleProxy{
+		config:     config,
+		gatewayURL: gatewayURL,
+		logger:     logger,
+	}, nil
+}
+
+// ServeHTTP implements the http.Handler interface
+func (p *SimpleProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startTime := time.Now()
+
+	p.logger.Printf("Request: %s %s from %s", r.Method, r.URL.String(), r.RemoteAddr)
+
+	// Handle CONNECT method for HTTPS proxying
+	if r.Method == "CONNECT" {
+		p.handleConnect(w, r)
+		p.logger.Printf("CONNECT request completed in %v", time.Since(startTime))
+		return
+	}
+
+	if p.shouldRouteToGateway(r.Host) {
+		p.logger.Printf("Routing %s to gateway", r.Host)
+		p.routeToGateway(w, r)
+	} else {
+		p.logger.Printf("Host %s not in MCP host list, blocking", r.Host)
+		http.Error(w, fmt.Sprintf("Host %s not allowed", r.Host), http.StatusForbidden)
+	}
+
+	p.logger.Printf("Request completed in %v", time.Since(startTime))
+}
+
+// shouldRouteToGateway checks if the request should be routed to the gateway
+func (p *SimpleProxy) shouldRouteToGateway(host string) bool {
+	// Remove port from host if present
+	hostWithoutPort := strings.Split(host, ":")[0]
+
+	for _, mcpHost := range p.config.MCPHosts {
+		if strings.Contains(hostWithoutPort, mcpHost) || hostWithoutPort == mcpHost {
+			return true
+		}
+	}
+	return false
+}
+
+// handleConnect handles HTTPS CONNECT requests
+func (p *SimpleProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	host := r.Host
+	if host == "" {
+		host = r.URL.Host
+	}
+
+	if !p.shouldRouteToGateway(host) {
+		p.logger.Printf("CONNECT to %s blocked - not in MCP host list", host)
+		http.Error(w, fmt.Sprintf("CONNECT to %s not allowed", host), http.StatusForbidden)
+		return
+	}
+
+	p.logger.Printf("CONNECT to %s - routing through gateway", host)
+
+	// For CONNECT requests to MCP hosts, we need to establish a tunnel to the gateway
+	// and let it handle the SSL termination and forwarding
+	gatewayHost := p.gatewayURL.Host
+	if !strings.Contains(gatewayHost, ":") {
+		if p.gatewayURL.Scheme == "https" {
+			gatewayHost += ":443"
+		} else {
+			gatewayHost += ":80"
+		}
+	}
+
+	// Connect to the gateway
+	destConn, err := net.Dial("tcp", gatewayHost)
+	if err != nil {
+		p.logger.Printf("Failed to connect to gateway %s: %v", gatewayHost, err)
+		http.Error(w, "Gateway unavailable", http.StatusBadGateway)
+		return
+	}
+	defer destConn.Close()
+
+	// Send CONNECT request to gateway with original host info
+	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-Original-Host: %s\r\n\r\n", host, host, host)
+	if _, err := destConn.Write([]byte(connectReq)); err != nil {
+		p.logger.Printf("Failed to send CONNECT to gateway: %v", err)
+		http.Error(w, "Gateway error", http.StatusBadGateway)
+		return
+	}
+
+	// Hijack the client connection
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+
+	clientConn, _, err := hijacker.Hijack()
+	if err != nil {
+		p.logger.Printf("Failed to hijack connection: %v", err)
+		return
+	}
+	defer clientConn.Close()
+
+	// Send 200 Connection Established to client
+	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		p.logger.Printf("Failed to send 200 response: %v", err)
+		return
+	}
+
+	// Start bidirectional copying
+	go p.copyData(destConn, clientConn, "gateway->client")
+	p.copyData(clientConn, destConn, "client->gateway")
+}
+
+// copyData copies data between connections with logging
+func (p *SimpleProxy) copyData(dst, src net.Conn, direction string) {
+	defer dst.Close()
+	defer src.Close()
+
+	written, err := io.Copy(dst, src)
+	if err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
+		p.logger.Printf("Copy error (%s): %v", direction, err)
+	} else {
+		p.logger.Printf("Copy complete (%s): %d bytes", direction, written)
+	}
+}
+func (p *SimpleProxy) routeToGateway(w http.ResponseWriter, r *http.Request) {
+	// Store original host for the gateway to use for routing
+	originalHost := r.Host
+
+	// Create a copy of the request to modify
+	proxyReq := r.Clone(r.Context())
+
+	// Update the request to point to the gateway
+	proxyReq.URL.Scheme = p.gatewayURL.Scheme
+	proxyReq.URL.Host = p.gatewayURL.Host
+	proxyReq.Host = p.gatewayURL.Host
+
+	// Add headers for the gateway to understand the original request
+	proxyReq.Header.Set("X-Original-Host", originalHost)
+	proxyReq.Header.Set("X-Forwarded-Host", originalHost)
+	proxyReq.Header.Set("X-Forwarded-Proto", "https")
+
+	// Log the forwarded request details
+	p.logger.Printf("Forwarding to gateway: %s %s", proxyReq.Method, proxyReq.URL.String())
+	p.logger.Printf("Original host: %s", originalHost)
+
+	// Create reverse proxy
+	proxy := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			// Director function is called to modify the request
+			// We've already modified proxyReq above
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			p.logger.Printf("Gateway proxy error: %v", err)
+			http.Error(w, "Gateway unavailable", http.StatusBadGateway)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			p.logger.Printf("Gateway response: %d %s", resp.StatusCode, resp.Status)
+			return nil
+		},
+	}
+
+	// Use our modified request
+	proxy.ServeHTTP(w, proxyReq)
+}
+
+// loadConfig loads configuration from a JSON file
+func loadConfig(filename string) (*Config, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open config file: %w", err)
+	}
+	defer file.Close()
+
+	var config Config
+	decoder := json.NewDecoder(file)
+	if err := decoder.Decode(&config); err != nil {
+		return nil, fmt.Errorf("failed to decode config: %w", err)
+	}
+
+	// Validate required fields
+	if config.ProxyPort == 0 {
+		config.ProxyPort = 8080 // Default port
+	}
+	if config.GatewayURL == "" {
+		return nil, fmt.Errorf("gateway_url is required")
+	}
+	if len(config.MCPHosts) == 0 {
+		return nil, fmt.Errorf("mcp_hosts list cannot be empty")
+	}
+
+	return &config, nil
+}
+
+// createDefaultConfig creates a default configuration file
+func createDefaultConfig(filename string) error {
+	defaultConfig := Config{
+		ProxyPort: 8080,
+		MCPHosts: []string{
+			"mcp.github.com",
+			"api.anthropic.com",
+			"mcp.openai.com",
+		},
+		GatewayURL: "https://agentgateway.dev",
+		LogLevel:   "info",
+	}
+
+	file, err := os.Create(filename)
+	if err != nil {
+		return fmt.Errorf("failed to create config file: %w", err)
+	}
+	defer file.Close()
+
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(defaultConfig); err != nil {
+		return fmt.Errorf("failed to write config: %w", err)
+	}
+
+	return nil
+}
+
+// healthCheck provides a simple health check endpoint
+func (p *SimpleProxy) healthCheck(w http.ResponseWriter, r *http.Request) {
+	response := map[string]interface{}{
+		"status":      "healthy",
+		"gateway_url": p.config.GatewayURL,
+		"mcp_hosts":   p.config.MCPHosts,
+		"proxy_port":  p.config.ProxyPort,
+		"timestamp":   time.Now().Unix(),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func main() {
+	configFile := "proxy-config.json"
+
+	// Check if config file exists, create default if not
+	if _, err := os.Stat(configFile); os.IsNotExist(err) {
+		fmt.Printf("Config file %s not found, creating default...\n", configFile)
+		if err := createDefaultConfig(configFile); err != nil {
+			log.Fatalf("Failed to create default config: %v", err)
+		}
+		fmt.Printf("Default config created at %s. Please review and modify as needed.\n", configFile)
+	}
+
+	// Load configuration
+	config, err := loadConfig(configFile)
+	if err != nil {
+		log.Fatalf("Failed to load config: %v", err)
+	}
+
+	// Create proxy
+	proxy, err := NewSimpleProxy(config)
+	if err != nil {
+		log.Fatalf("Failed to create proxy: %v", err)
+	}
+
+	// Set up HTTP server with routes
+	mux := http.NewServeMux()
+
+	// Health check endpoint - handle locally, don't proxy
+	mux.HandleFunc("/health", proxy.healthCheck)
+
+	// All other requests go through the proxy
+	mux.Handle("/", proxy)
+
+	server := &http.Server{
+		Addr:         fmt.Sprintf(":%d", config.ProxyPort),
+		Handler:      mux,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	// Print startup information
+	fmt.Printf("=== MCP Proxy Phase 1 ===\n")
+	fmt.Printf("Proxy listening on port %d\n", config.ProxyPort)
+	fmt.Printf("Gateway URL: %s\n", config.GatewayURL)
+	fmt.Printf("MCP Hosts: %v\n", config.MCPHosts)
+	fmt.Printf("Health check available at http://localhost:%d/health\n", config.ProxyPort)
+	fmt.Printf("\nTo test the proxy:\n")
+	fmt.Printf("curl -x http://localhost:%d http://mcp.github.com/test\n", config.ProxyPort)
+	fmt.Printf("curl -x http://localhost:%d https://api.anthropic.com/test\n", config.ProxyPort)
+	fmt.Printf("========================\n\n")
+
+	// Start server
+	log.Printf("Starting proxy server on :%d", config.ProxyPort)
+	if err := server.ListenAndServe(); err != nil {
+		log.Fatalf("Server failed: %v", err)
+	}
+}

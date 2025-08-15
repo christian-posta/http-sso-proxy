@@ -1,0 +1,10 @@
+{
+  "proxy_port": 9090,
+  "mcp_hosts": [
+    "mcp.github.com",
+    "api.anthropic.com",
+    "mcp.openai.com"
+  ],
+  "gateway_url": "https://agentgateway.dev",
+  "log_level": "info"
+}
