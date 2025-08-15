@@ -397,7 +397,23 @@ func (am *AuthManager) refreshTokens(refreshToken string) error {
 	return nil
 }
 
-// GetIDToken returns the ID token for JWT extraction
+// cleanTokens removes existing tokens and forces fresh authentication
+func (am *AuthManager) cleanTokens() error {
+	// Remove the token file if it exists
+	if _, err := os.Stat(am.tokenPath); err == nil {
+		if err := os.Remove(am.tokenPath); err != nil {
+			return fmt.Errorf("failed to remove token file: %w", err)
+		}
+		am.logger.Printf("Existing tokens removed from %s", am.tokenPath)
+	} else if os.IsNotExist(err) {
+		am.logger.Printf("No existing tokens found to clean")
+	} else {
+		return fmt.Errorf("failed to check token file: %w", err)
+	}
+	return nil
+}
+
+// GetIDToken returns the ID token for JWT injection
 func (am *AuthManager) GetIDToken() (string, error) {
 	tokens, err := am.loadTokens()
 	if err != nil {
@@ -409,4 +425,16 @@ func (am *AuthManager) GetIDToken() (string, error) {
 	}
 
 	return tokens.IDToken, nil
+}
+
+// GetCurrentIDToken returns the current valid ID token, refreshing if necessary
+func (am *AuthManager) GetCurrentIDToken() (string, error) {
+	// Ensure we have valid tokens first
+	if !am.hasValidTokens() {
+		if err := am.Authenticate(); err != nil {
+			return "", fmt.Errorf("authentication failed: %w", err)
+		}
+	}
+
+	return am.GetIDToken()
 }

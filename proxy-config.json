@@ -5,7 +5,7 @@
     "api.anthropic.com",
     "mcp.openai.com"
   ],
-  "gateway_url": "https://agentgateway.dev",
+  "gateway_url": "http://localhost:3000",
   "log_level": "info",
   "oauth": {
     "client_id": "http-sso-proxy",

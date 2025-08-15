@@ -1,10 +1,13 @@
-.PHONY: build run test clean cross-compile install-deps auth-test
+.PHONY: build run test clean cross-compile install-deps auth-test clean-run
 
 build:
 	go build -o mcp-proxy .
 
 run: build
 	./mcp-proxy
+
+clean-run: build
+	./mcp-proxy --clean
 
 test:
 	chmod +x test-proxy.sh
@@ -45,3 +48,18 @@ phase2: install-deps build
 	@echo "✅ Automatic token management"
 	@echo ""
 	@echo "Next: Configure OAuth in proxy-config.json and run 'make run'"
+
+# Phase 3: JWT Injection & Gateway Integration
+phase3: install-deps build
+	@echo "=== Phase 3 Complete ==="
+	@echo "✅ OAuth Device Code Flow authentication"
+	@echo "✅ Token storage and refresh"
+	@echo "✅ JWT ID Token injection into requests"
+	@echo "✅ Enhanced request logging with JWT info"
+	@echo "✅ Health check shows JWT status"
+	@echo "✅ Both HTTP and HTTPS CONNECT support JWT injection"
+	@echo ""
+	@echo "Your proxy now injects user JWTs into all MCP requests!"
+	@echo "agentgateway.dev will receive requests with full user context"
+	@echo ""
+	@echo "Next: Test with 'make test' or run 'make run'"

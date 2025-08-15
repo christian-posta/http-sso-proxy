@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -129,8 +130,29 @@ func (p *SimpleProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	defer destConn.Close()
 
-	// Send CONNECT request to gateway with original host info
-	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-Original-Host: %s\r\n\r\n", host, host, host)
+	// Prepare headers for the gateway
+	headers := []string{
+		fmt.Sprintf("CONNECT %s HTTP/1.1", host),
+		fmt.Sprintf("Host: %s", host),
+		fmt.Sprintf("X-Original-Host: %s", host),
+	}
+
+	// Add JWT if authentication is available
+	if p.authManager != nil {
+		idToken, err := p.authManager.GetCurrentIDToken()
+		if err != nil {
+			p.logger.Printf("Warning: Could not get ID token for CONNECT request: %v", err)
+		} else {
+			headers = append(headers, fmt.Sprintf("Authorization: Bearer %s", idToken))
+			p.logger.Printf("Injected JWT for CONNECT request (token: %s...)", idToken[:20])
+		}
+	}
+
+	// Add empty line to end headers
+	headers = append(headers, "")
+
+	// Send CONNECT request to gateway with headers
+	connectReq := strings.Join(headers, "\r\n")
 	if _, err := destConn.Write([]byte(connectReq)); err != nil {
 		p.logger.Printf("Failed to send CONNECT to gateway: %v", err)
 		http.Error(w, "Gateway error", http.StatusBadGateway)
@@ -191,9 +213,24 @@ func (p *SimpleProxy) routeToGateway(w http.ResponseWriter, r *http.Request) {
 	proxyReq.Header.Set("X-Forwarded-Host", originalHost)
 	proxyReq.Header.Set("X-Forwarded-Proto", "https")
 
+	// Inject JWT if authentication is available
+	if p.authManager != nil {
+		idToken, err := p.authManager.GetCurrentIDToken()
+		if err != nil {
+			p.logger.Printf("Warning: Could not get ID token for request: %v", err)
+		} else {
+			proxyReq.Header.Set("Authorization", "Bearer "+idToken)
+			p.logger.Printf("Injected JWT for user (token: %s...)", idToken[:20])
+		}
+	} else {
+		p.logger.Printf("No auth manager available - sending request without JWT")
+	}
+
 	// Log the forwarded request details
 	p.logger.Printf("Forwarding to gateway: %s %s", proxyReq.Method, proxyReq.URL.String())
 	p.logger.Printf("Original host: %s", originalHost)
+	p.logger.Printf("Headers: Authorization=%s, X-Original-Host=%s",
+		proxyReq.Header.Get("Authorization"), proxyReq.Header.Get("X-Original-Host"))
 
 	// Create reverse proxy
 	proxy := &httputil.ReverseProxy{
@@ -277,6 +314,14 @@ func createDefaultConfig(filename string) error {
 	return nil
 }
 
+// cleanTokens removes existing tokens and forces fresh authentication
+func (p *SimpleProxy) cleanTokens() error {
+	if p.authManager != nil {
+		return p.authManager.cleanTokens()
+	}
+	return nil
+}
+
 // healthCheck provides a simple health check endpoint
 func (p *SimpleProxy) healthCheck(w http.ResponseWriter, r *http.Request) {
 	response := map[string]interface{}{
@@ -290,13 +335,27 @@ func (p *SimpleProxy) healthCheck(w http.ResponseWriter, r *http.Request) {
 	// Add authentication status
 	if p.authManager != nil {
 		authStatus := "unauthenticated"
+		jwtStatus := "not_available"
+
 		if p.authManager.hasValidTokens() {
 			authStatus = "authenticated"
+
+			// Check if we can get an ID token
+			if idToken, err := p.authManager.GetIDToken(); err == nil {
+				jwtStatus = "available"
+				response["jwt_preview"] = idToken[:20] + "..."
+			} else {
+				jwtStatus = "error"
+				response["jwt_error"] = err.Error()
+			}
 		}
+
 		response["auth_status"] = authStatus
+		response["jwt_status"] = jwtStatus
 		response["oauth_enabled"] = true
 	} else {
 		response["oauth_enabled"] = false
+		response["jwt_status"] = "disabled"
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -304,6 +363,11 @@ func (p *SimpleProxy) healthCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	// Parse command line flags
+	var cleanMode bool
+	flag.BoolVar(&cleanMode, "clean", false, "Remove existing tokens and force re-authentication")
+	flag.Parse()
+
 	configFile := "proxy-config.json"
 
 	// Check if config file exists, create default if not
@@ -325,6 +389,17 @@ func main() {
 	proxy, err := NewSimpleProxy(config)
 	if err != nil {
 		log.Fatalf("Failed to create proxy: %v", err)
+	}
+
+	// Handle clean mode
+	if cleanMode {
+		fmt.Printf("=== Clean Mode Enabled ===\n")
+		if err := proxy.cleanTokens(); err != nil {
+			fmt.Printf("Warning: Failed to clean tokens: %v\n", err)
+		} else {
+			fmt.Printf("✅ Existing tokens removed\n")
+		}
+		fmt.Printf("Forcing fresh authentication...\n\n")
 	}
 
 	// Perform authentication if OAuth is configured
@@ -354,16 +429,21 @@ func main() {
 	}
 
 	// Print startup information
-	fmt.Printf("=== MCP Proxy Phase 2 ===\n")
+	fmt.Printf("=== MCP Proxy Phase 3 ===\n")
 	fmt.Printf("Proxy listening on port %d\n", config.ProxyPort)
 	fmt.Printf("Gateway URL: %s\n", config.GatewayURL)
 	fmt.Printf("MCP Hosts: %v\n", config.MCPHosts)
 	if config.OAuth != nil {
 		fmt.Printf("OAuth: Enabled (Issuer: %s)\n", config.OAuth.IssuerURL)
+		fmt.Printf("JWT Injection: Enabled\n")
 	} else {
 		fmt.Printf("OAuth: Disabled\n")
+		fmt.Printf("JWT Injection: Disabled\n")
 	}
 	fmt.Printf("Health check available at http://localhost:%d/health\n", config.ProxyPort)
+	fmt.Printf("\nUsage:\n")
+	fmt.Printf("  ./mcp-proxy          - Start with existing tokens\n")
+	fmt.Printf("  ./mcp-proxy --clean  - Remove tokens and re-authenticate\n")
 	fmt.Printf("\nTo test the proxy:\n")
 	fmt.Printf("curl -x http://localhost:%d http://mcp.github.com/test\n", config.ProxyPort)
 	fmt.Printf("curl -x http://localhost:%d https://api.anthropic.com/test\n", config.ProxyPort)

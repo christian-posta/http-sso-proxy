@@ -25,10 +25,13 @@ This proxy solves the MCP authentication problem by:
 - Secure token storage (`~/.mcp-proxy/tokens.json`)
 - Support for any OIDC-compliant identity provider
 
-### Phase 3: JWT Injection (Coming Soon)
-- JWT extraction from OAuth tokens
-- Authorization header injection
-- Original host preservation
+### Phase 3: JWT Injection & Gateway Integration ✅
+- JWT ID token injection into all MCP requests
+- Authorization header: `Bearer <id_token>`
+- Original host preservation: `X-Original-Host`
+- Enhanced request logging with JWT information
+- Both HTTP and HTTPS CONNECT support
+- Health check shows JWT status and availability
 
 ### Phase 4: Production Ready (Coming Soon)
 - Cross-platform builds
@@ -68,7 +71,11 @@ Edit `proxy-config.json` with your OAuth settings:
 ### 3. Run the Proxy
 
 ```bash
+# Start with existing tokens (if available)
 ./mcp-proxy
+
+# Start fresh (remove existing tokens and re-authenticate)
+./mcp-proxy --clean
 ```
 
 On first run, you'll see:
@@ -122,8 +129,12 @@ VS Code/Cursor → MCP Proxy → agentgateway.dev → MCP Servers
 
 1. **VS Code** connects to proxy (no auth needed)
 2. **Proxy** authenticates user via OAuth device code flow
-3. **Proxy** forwards MCP requests to gateway with user JWT
-4. **Gateway** makes authenticated calls to actual MCP servers
+3. **Proxy** forwards MCP requests to gateway with:
+   - `Authorization: Bearer <id_token>` - User's JWT identity
+   - `X-Original-Host: <mcp-host>` - Original MCP server hostname
+   - Enhanced logging of user context
+4. **agentgateway.dev** receives requests with full user identity and routing context
+5. **Gateway** makes authenticated calls to actual MCP servers using the user's JWT
 
 ## Token Management
 
@@ -164,8 +175,21 @@ go build -o mcp-proxy .
 ### Run
 
 ```bash
+# Normal mode - uses existing tokens if available
 ./mcp-proxy
+
+# Clean mode - removes existing tokens and forces re-authentication
+./mcp-proxy --clean
 ```
+
+### Clean Mode
+
+The `--clean` flag is useful for:
+- **Development testing** - fresh authentication each time
+- **Debugging auth issues** - clear out corrupted tokens  
+- **Security** - force re-authentication when needed
+- **Testing different users** - clear previous user's tokens
+- **Token rotation** - ensure fresh tokens are used
 
 ## Troubleshooting
 
